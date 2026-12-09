@@ -1,0 +1,43 @@
+# Byte-compiled / optimized / DLL files
+__pycache__/
+*.py[cod]
+*$py.class
+
+# Distribution / packaging
+dist/
+build/
+*.egg-info/
+.eggs/
+
+# Virtual environments
+.venv/
+venv/
+ENV/
+
+# Testing & linting caches
+.pytest_cache/
+.ruff_cache/
+.mypy_cache/
+.coverage
+htmlcov/
+
+# Local environment, secrets & browser profiles (NEVER commit)
+.env
+.env.*
+profiles/
+auth_cache/
+cookies.json
+storage_state*.json
+*.local.json
+
+# Generated media artifacts
+outputs/
+*.wav
+*.mp3
+*.m4a
+*.mp4
+
+# macOS / IDE
+.DS_Store
+.idea/
+.vscode/

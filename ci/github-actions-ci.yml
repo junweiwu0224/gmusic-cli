@@ -1,0 +1,43 @@
+name: CI
+
+on:
+  push:
+    branches: ["main"]
+  pull_request:
+
+jobs:
+  test:
+    name: Lint & Test (${{ matrix.os }}, Python ${{ matrix.python-version }})
+    runs-on: ${{ matrix.os }}
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-latest, macos-latest]
+        python-version: ["3.11", "3.12", "3.13"]
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Install uv
+        uses: astral-sh/setup-uv@v5
+        with:
+          enable-cache: true
+
+      - name: Set up Python ${{ matrix.python-version }}
+        run: uv python install ${{ matrix.python-version }}
+
+      - name: Install package and dev dependencies
+        run: uv sync --python ${{ matrix.python-version }} --extra dev
+
+      - name: Lint with Ruff
+        run: uv run ruff check src tests
+
+      - name: Run pytest suite
+        run: uv run pytest -v
+
+      - name: Smoke-test CLI dry-run & bundled Skill
+        run: |
+          uv run gmusic --version
+          uv run gmusic generate --dry-run --sound "1980s City Pop, Fender Rhodes, 102 BPM in F# minor" --bpm 102 --length 1:30 -o json
+          uv run gmusic skill show | head -n 15

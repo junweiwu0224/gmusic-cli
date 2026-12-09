@@ -1,0 +1,78 @@
+[build-system]
+requires = ["hatchling>=1.24.0"]
+build-backend = "hatchling.build"
+
+[project]
+name = "gmusic-cli"
+version = "0.1.0"
+description = "CLI and AI Agent Skill for Google Flow Music (Lyria 3.5): compose, remix, split stems, generate music videos, and download lossless audio."
+readme = "README.md"
+license = "MIT"
+requires-python = ">=3.11"
+authors = [
+  { name = "junweiwu0224" },
+]
+keywords = [
+  "google-flow-music",
+  "flow-music",
+  "lyria",
+  "lyria-3-5",
+  "ai-music",
+  "cli",
+  "agent-skills",
+  "antigravity",
+  "claude-code",
+  "playwright",
+]
+classifiers = [
+  "Development Status :: 4 - Beta",
+  "Environment :: Console",
+  "Intended Audience :: Developers",
+  "License :: OSI Approved :: MIT License",
+  "Operating System :: MacOS",
+  "Operating System :: Microsoft :: Windows",
+  "Operating System :: POSIX :: Linux",
+  "Programming Language :: Python :: 3",
+  "Programming Language :: Python :: 3.11",
+  "Programming Language :: Python :: 3.12",
+  "Programming Language :: Python :: 3.13",
+  "Topic :: Multimedia :: Sound/Audio",
+  "Topic :: Software Development :: Libraries :: Python Modules",
+]
+dependencies = [
+  "click>=8.1.7",
+  "httpx>=0.27.0",
+  "playwright>=1.49.0",
+  "pydantic>=2.7.0",
+  "python-dotenv>=1.0.1",
+]
+
+[project.optional-dependencies]
+dev = [
+  "pytest>=8.2.0",
+  "ruff>=0.6.0",
+]
+
+[project.urls]
+Homepage = "https://github.com/junweiwu0224/gmusic-cli"
+Repository = "https://github.com/junweiwu0224/gmusic-cli"
+Issues = "https://github.com/junweiwu0224/gmusic-cli/issues"
+Documentation = "https://github.com/junweiwu0224/gmusic-cli/blob/main/docs/USAGE.md"
+
+[project.scripts]
+gmusic = "gmusic.cli:main"
+
+[tool.hatch.build.targets.wheel]
+packages = ["src/gmusic"]
+
+[tool.pytest.ini_options]
+testpaths = ["tests"]
+pythonpath = ["src"]
+
+[tool.ruff]
+line-length = 100
+target-version = "py311"
+
+[tool.ruff.lint]
+select = ["E", "F", "I", "B", "UP"]
+ignore = ["E501"]
