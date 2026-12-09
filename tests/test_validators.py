@@ -146,3 +146,28 @@ def test_producer_stems_and_video_requests(tmp_path: Path) -> None:
     assert social.estimated_credits == 0
     mv = VideoRequest(mode="music-video", clip_id=SAMPLE_UUID, prompt="Neon rain")
     assert mv.estimated_credits == 25
+
+
+def test_stealth_chrome_launch_kwargs(tmp_path: Path) -> None:
+    from gmusic.browser import build_persistent_launch_kwargs
+    from gmusic.config import RuntimeConfig
+
+    cfg = RuntimeConfig(
+        home=tmp_path,
+        profile="default",
+        output_dir=tmp_path,
+        browser_visibility="auto",
+        default_model="lyria-3.5",
+        default_format="wav",
+        max_credits=None,
+        timeout_sec=120,
+        proxy=None,
+        chrome_path=None,
+    )
+    login_kw = build_persistent_launch_kwargs(cfg, headless=False, for_login=True)
+    assert login_kw["chromium_sandbox"] is True
+    assert login_kw["locale"] == "en-US"
+    assert login_kw["no_viewport"] is True
+    assert "--enable-automation" in login_kw["ignore_default_args"]
+    assert "--password-store=basic" in login_kw["args"]
+    assert "--disable-blink-features=AutomationControlled" in login_kw["args"]

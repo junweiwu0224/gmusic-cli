@@ -174,15 +174,18 @@ def _set_switch(locator: Locator, desired: bool) -> None:
 
 
 def _fill_labeled_field(page: Page, label_text: str, value: str) -> None:
-    """Fill an input located inside or next to a label container (e.g. BPM, Length, Seed)."""
+    """Fill an input located inside or next to a label container (e.g. BPM, Length, Seed, Start:)."""
     filled = page.evaluate(
         """({ labelText, val }) => {
-            const spans = Array.from(document.querySelectorAll('span, div, label'));
-            for (const el of spans) {
-                if ((el.textContent || '').trim() === labelText) {
+            const norm = (s) => (s || '').trim().replace(/:$/, '').toLowerCase();
+            const target = norm(labelText);
+            const nodes = Array.from(document.querySelectorAll('span, div, label'));
+            for (const el of nodes) {
+                if (el.children.length > 1) continue;
+                if (norm(el.textContent) === target) {
                     let container = el.parentElement;
                     for (let depth = 0; depth < 4 && container; depth++) {
-                        const input = container.querySelector('input, textarea');
+                        const input = container.querySelector('input:not([type="file"]):not([type="hidden"]), textarea');
                         if (input && !input.disabled) {
                             input.focus();
                             const proto = input.tagName === 'TEXTAREA'
@@ -212,7 +215,8 @@ def _fill_labeled_field(page: Page, label_text: str, value: str) -> None:
 
 
 def _set_range_slider(page: Page, value: float) -> None:
-    """Set a React range slider (`0.0..1.0`, e.g. Cover Strength) reliably."""
+    """Set Cover Strength slider (`0.00..1.00`, step `0.01`), supporting Radix `[role='slider']`."""
+    clamped = round(max(0.0, min(1.0, value)), 2)
     ok = page.evaluate(
         """(val) => {
             const slider = document.querySelector('input[type="range"]');
@@ -224,20 +228,29 @@ def _set_range_slider(page: Page, value: float) -> None:
             slider.dispatchEvent(new Event('change', { bubbles: true }));
             return true;
         }""",
-        round(value, 2),
+        clamped,
     )
-    if not ok:
-        # Fallback for Radix UI `[role="slider"]`
-        slider = page.get_by_role("slider").first
-        if slider.count() > 0:
-            box = slider.bounding_box()
-            if box:
-                track = slider.locator("xpath=..").bounding_box() or box
-                target_x = track["x"] + max(0.0, min(1.0, value)) * track["width"]
-                target_y = track["y"] + track["height"] / 2
-                page.mouse.click(target_x, target_y)
-                return
-        raise BrowserError("Could not locate Cover Strength slider control.")
+    if ok:
+        return
+
+    # Flow Music uses Radix UI `[role="slider"]` (min=0, max=1, step=0.01, default=0.5)
+    slider = page.locator('[role="slider"]').first
+    if slider.count() > 0:
+        slider.scroll_into_view_if_needed()
+        slider.focus()
+        now_attr = slider.get_attribute("aria-valuenow")
+        try:
+            current = float(now_attr) if now_attr is not None else 0.5
+        except ValueError:
+            slider.press("Home")
+            current = 0.0
+        delta_steps = int(round((clamped - current) * 100))
+        key = "ArrowRight" if delta_steps > 0 else "ArrowLeft"
+        for _ in range(abs(delta_steps)):
+            slider.press(key)
+        return
+
+    raise BrowserError("Could not locate Cover Strength slider control.")
 
 
 # -----------------------------------------------------------------------------
@@ -309,12 +322,10 @@ def generate_song(
 
         # 4. Optional Details (Title, Cover Image, Prompt Image)
         if req.title or req.cover_image or req.cover_prompt:
-            expand_details = page.locator('button:has-text("Details"), button[aria-label*="Details" i]').first
+            expand_details = page.locator('button[aria-label="Expand Details section"]').first
             if expand_details.count() > 0 and expand_details.is_visible():
-                aria_exp = expand_details.get_attribute("aria-expanded")
-                if aria_exp == "false":
-                    expand_details.click()
-                    page.wait_for_timeout(250)
+                expand_details.click()
+                page.wait_for_timeout(250)
 
             if req.title:
                 title_input = page.locator(
@@ -326,9 +337,13 @@ def generate_song(
                     _fill_labeled_field(page, "Title", req.title)
 
             if req.cover_image:
-                with page.expect_file_chooser(timeout=10_000) as fc_info:
-                    page.get_by_role("button", name=re.compile("Upload image", re.I)).first.click()
-                fc_info.value.set_files(str(req.cover_image))
+                hidden_img = page.locator('input[type="file"][accept*="image"]').last
+                if hidden_img.count() > 0:
+                    hidden_img.set_input_files(str(req.cover_image))
+                else:
+                    with page.expect_file_chooser(timeout=10_000) as fc_info:
+                        page.get_by_role("button", name=re.compile("Upload image", re.I)).first.click()
+                    fc_info.value.set_files(str(req.cover_image))
                 page.wait_for_timeout(1200)
             elif req.cover_prompt:
                 page.get_by_role("button", name=re.compile("Prompt image", re.I)).first.click()
@@ -428,19 +443,28 @@ def run_producer(
             page.keyboard.press("Escape")
             page.wait_for_timeout(250)
 
-        # Attach multimodal audio or image if provided
-        for attachment in (req.ref_audio, req.ref_image):
-            if attachment:
-                file_inputs = page.locator('input[type="file"]')
-                if file_inputs.count() > 0:
-                    file_inputs.first.set_input_files(str(attachment))
-                else:
-                    with page.expect_file_chooser(timeout=10_000) as fc_info:
-                        page.get_by_role(
-                            "button", name=re.compile("Add audio or image|Attach|Upload", re.I)
-                        ).first.click()
-                    fc_info.value.set_files(str(attachment))
-                page.wait_for_timeout(1500)
+        # Attach multimodal audio or image via Flow Music's dedicated hidden file inputs
+        if req.ref_audio:
+            audio_input = page.locator('input[type="file"][aria-label="Upload audio file"]').first
+            if audio_input.count() > 0:
+                audio_input.set_input_files(str(req.ref_audio))
+            else:
+                with page.expect_file_chooser(timeout=10_000) as fc_info:
+                    page.get_by_role("button", name=re.compile("Add audio or image", re.I)).first.click()
+                    page.get_by_text(re.compile("Audio", re.I)).first.click()
+                fc_info.value.set_files(str(req.ref_audio))
+            page.wait_for_timeout(1800)
+
+        if req.ref_image:
+            img_input = page.locator('input[type="file"][aria-label="Upload image file"]').first
+            if img_input.count() > 0:
+                img_input.set_input_files(str(req.ref_image))
+            else:
+                with page.expect_file_chooser(timeout=10_000) as fc_info:
+                    page.get_by_role("button", name=re.compile("Add audio or image", re.I)).first.click()
+                    page.get_by_text(re.compile("Image", re.I)).first.click()
+                fc_info.value.set_files(str(req.ref_image))
+            page.wait_for_timeout(1500)
 
         generated_clips: list[dict[str, Any]] = []
         reply_excerpt = ""
@@ -554,34 +578,42 @@ def remix_song(
         tracker.baseline_ids.add(req.clip_id)
 
         # Open More options -> Remix -> <Mode>
-        more_btn = page.get_by_role("button", name=re.compile("More options", re.I)).first
+        more_btn = page.locator('button[aria-label*="More options" i]').first
         more_btn.click()
         page.get_by_text("Remix", exact=True).first.hover()
         page.wait_for_timeout(250)
         page.get_by_text(mode_menu_label, exact=True).first.click()
-        page.wait_for_timeout(600)
+        page.wait_for_timeout(800)
 
         if req.mode == "variation":
             _log("Triggered Variation (--yes confirmed); waiting for new clip...")
         elif req.mode == "trim":
             assert req.trim_start_s is not None and req.trim_end_s is not None
-            _fill_labeled_field(page, "Start", format_mmss(req.trim_start_s))
-            _fill_labeled_field(page, "End", format_mmss(req.trim_end_s))
+            dialog = page.get_by_role("dialog").last
+            dialog.wait_for(state="visible", timeout=10_000)
+            _fill_labeled_field(page, "Start:", format_mmss(req.trim_start_s))
+            _fill_labeled_field(page, "End:", format_mmss(req.trim_end_s))
             if req.loop:
-                loop_switch = page.get_by_role("switch").first
+                loop_switch = dialog.get_by_role("switch").first
                 if loop_switch.count() > 0:
                     _set_switch(loop_switch, True)
-            page.get_by_role("button", name="Trim", exact=True).last.click()
+            dialog.get_by_role("button", name="Trim", exact=True).click()
         else:
-            # Cover / Extend / Replace share Instruction, Edit Lyrics, and Seed drawers
+            # Cover / Extend / Replace open inside the right-hand session panel
             if req.mode == "cover":
                 _set_range_slider(page, req.strength)
             elif req.mode == "extend":
-                if req.extend_from_s is not None:
-                    _fill_labeled_field(page, "Extend from", format_mmss(req.extend_from_s))
-                if req.extend_length_s is not None:
-                    with contextlib.suppress(BrowserError):
-                        _fill_labeled_field(page, "Length", format_mmss(req.extend_length_s))
+                settings_btn = page.get_by_role("button", name="Settings", exact=True).first
+                if (req.extend_from_s is not None or req.extend_length_s is not None) and settings_btn.count() > 0:
+                    settings_btn.click()
+                    page.wait_for_timeout(250)
+                    if req.extend_from_s is not None:
+                        _fill_labeled_field(page, "Extend from", format_mmss(req.extend_from_s))
+                    if req.extend_length_s is not None:
+                        with contextlib.suppress(BrowserError):
+                            _fill_labeled_field(page, "Length", format_mmss(req.extend_length_s))
+                    page.keyboard.press("Escape")
+                    page.wait_for_timeout(200)
             elif req.mode == "replace":
                 add_region_btn = page.locator('button[aria-label="Add region"]').first
                 for idx, (_start_s, _end_s) in enumerate(req.regions):
@@ -591,7 +623,7 @@ def remix_song(
 
             if req.instruction:
                 inst_box = page.locator(
-                    'textarea[aria-label="Instruction"], input[aria-label="Instruction"], textarea[placeholder*="instruction" i]'
+                    'textarea[aria-label="Instruction"], input[aria-label="Instruction"], [role="textbox"][aria-label="Instruction"]'
                 ).first
                 inst_box.fill(req.instruction)
 
@@ -599,24 +631,27 @@ def remix_song(
                 edit_lyrics_btn = page.get_by_role("button", name=re.compile("Edit Lyrics", re.I)).first
                 if edit_lyrics_btn.count() > 0 and edit_lyrics_btn.is_visible():
                     edit_lyrics_btn.click()
-                    page.wait_for_timeout(200)
+                    page.wait_for_timeout(250)
                 lyrics_box = page.locator('textarea[aria-label="Lyrics"], textarea').last
                 lyrics_box.fill(req.lyrics)
 
             if req.seed is not None:
-                adv = page.locator('[aria-label*="advanced" i], button:has-text("Advanced")').first
-                if adv.count() > 0 and adv.is_visible():
-                    adv.click()
-                    page.wait_for_timeout(200)
+                expand_adv = page.locator('button[aria-label="Expand Advanced section"]').first
+                if expand_adv.count() > 0 and expand_adv.is_visible():
+                    expand_adv.click()
+                    page.wait_for_timeout(250)
                 _fill_labeled_field(page, "Seed", str(req.seed))
 
             if req.title:
-                with contextlib.suppress(Exception):
-                    _fill_labeled_field(page, "Title", req.title)
+                expand_det = page.locator('button[aria-label="Expand Details section"]').first
+                if expand_det.count() > 0 and expand_det.is_visible():
+                    expand_det.click()
+                    page.wait_for_timeout(250)
+                title_in = page.locator('input[maxlength="100"], input[placeholder*="title" i]').last
+                if title_in.count() > 0:
+                    title_in.fill(req.title)
 
-            submit_btn = page.get_by_role(
-                "button", name=re.compile(r"^(Generate|Create|Cover|Extend|Replace|Apply)$", re.I)
-            ).last
+            submit_btn = page.get_by_role("button", name="Generate", exact=True).last
             submit_btn.click()
 
         _log(f"Waiting for {mode_menu_label} clip rendering...")
@@ -682,7 +717,7 @@ def split_stems(
         tracker.snapshot_baseline()
         tracker.baseline_ids.add(req.clip_id)
 
-        more_btn = page.get_by_role("button", name=re.compile("More options", re.I)).first
+        more_btn = page.locator('button[aria-label*="More options" i]').first
         more_btn.click()
         page.wait_for_timeout(250)
 
@@ -776,7 +811,7 @@ def create_video(
         tracker = _ClipTracker(page)
         tracker.snapshot_baseline()
 
-        more_btn = page.get_by_role("button", name=re.compile("More options", re.I)).first
+        more_btn = page.locator('button[aria-label*="More options" i]').first
         more_btn.click()
         page.wait_for_timeout(250)
 
@@ -958,7 +993,7 @@ def edit_song_details(
     cid = parse_clip_ref(clip_ref)
     with BrowserSession(config) as session:
         page = session.ensure_authenticated(f"/song/{cid}")
-        page.get_by_role("button", name=re.compile("More options", re.I)).first.click()
+        page.locator('button[aria-label*="More options" i]').first.click()
         page.get_by_text("Details", exact=False).first.hover()
         page.wait_for_timeout(200)
         page.get_by_text("Edit details", exact=False).first.click()
@@ -967,15 +1002,23 @@ def edit_song_details(
         dialog.wait_for(state="visible", timeout=10_000)
 
         if title is not None:
-            dialog.locator("input[type='text'], input:not([type])").first.fill(title)
+            name_box = dialog.get_by_role("textbox", name="Song name").first
+            if name_box.count() > 0:
+                name_box.fill(title)
+            else:
+                dialog.locator("input[type='text'], input:not([type])").first.fill(title)
         if displayed_lyrics is not None:
             dialog.locator("textarea").first.fill(displayed_lyrics)
         if cover_image is not None:
-            file_in = dialog.locator('input[type="file"]')
+            file_in = dialog.locator('input[type="file"][accept*="image"], input[type="file"]')
             if file_in.count() > 0:
                 file_in.first.set_input_files(str(cover_image))
+            else:
+                with page.expect_file_chooser(timeout=10_000) as fc_info:
+                    dialog.get_by_role("button", name="Upload", exact=True).click()
+                fc_info.value.set_files(str(cover_image))
 
-        dialog.get_by_role("button", name=re.compile("Save|Done|Update", re.I)).first.click()
+        dialog.get_by_role("button", name=re.compile("^Save$", re.I)).first.click()
         dialog.wait_for(state="hidden", timeout=15_000)
         session.persist_captured_auth()
 
@@ -1008,7 +1051,7 @@ def set_song_privacy(
 
     with BrowserSession(config) as session:
         page = session.ensure_authenticated(f"/song/{cid}")
-        page.get_by_role("button", name=re.compile("More options", re.I)).first.click()
+        page.locator('button[aria-label*="More options" i]').first.click()
         page.get_by_text("Details", exact=False).first.hover()
         page.wait_for_timeout(200)
         page.get_by_text("Privacy", exact=False).first.hover()

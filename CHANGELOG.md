@@ -5,6 +5,17 @@ All notable changes to `gmusic-cli` will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [0.1.1] - 2026-12-09
+
+### Fixed
+- **macOS OAuth Login Auto-Detection & Auto-Close (`gmusic auth login`)**:
+  - Replaced raw `subprocess.Popen` (`proc.wait()`) — which hung on macOS when closing a Chrome window without quitting the app and triggered macOS Keychain encryption mismatches — with a Playwright-owned real Chrome session (`chromium_sandbox=True`, `ignore_default_args=["--enable-automation"]`, `--disable-blink-features=AutomationControlled`, `--password-store=basic`).
+  - `gmusic auth login` now auto-triggers Flow Music's sign-in modal, watches `/__api/users/me` passively (skipping probes while Google OAuth tabs are active), flushes session cookies, and **automatically closes Chrome** as soon as login succeeds.
+- **Same-Origin Cookie Session Oracle (`/__api/users/me`)**:
+  - Removed the 20-second wait for a non-existent `authorization` header (`flowmusic.app` authenticates `/__api/*` via `HttpOnly` cookies), cutting headless session verification from >20s to ~1s.
+- **Audited DOM & Radix UI Controls (`driver.py`)**:
+  - Fixed `Cover` strength Radix `[role="slider"]` (`0.00..1.00`, `step=0.01`) stepping, `Trim Song` colon-suffixed labels (`Start:` / `End:`), `Extend` Settings popover opening, collapsible `Expand Advanced/Details section` buttons, dedicated `Upload audio file` / `Upload image file` inputs in `Producer`, and `More options for <song>` aria-label matching.
+
 ## [0.1.0] - 2026-12-09
 
 ### Added

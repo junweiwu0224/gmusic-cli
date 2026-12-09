@@ -122,6 +122,28 @@ class FlowMusicApiClient:
             return resp.json()
         raise ApiError(f"Unreachable retry exhaustion for {norm_path}")
 
+    def get_me(self) -> dict[str, Any]:
+        """Fetch the signed-in user's account record via `GET /__api/users/me`."""
+        for attempt in range(2):
+            auth = self._ensure_auth_material(force_refresh=(attempt > 0))
+            with self._build_httpx_client(auth) as client:
+                resp = client.get("/__api/users/me")
+            if resp.status_code == 200 and resp.content:
+                body = resp.json()
+                if isinstance(body, dict) and body.get("id"):
+                    if not auth.get("user_id") or not auth.get("username"):
+                        auth["user_id"] = str(body["id"])
+                        auth["username"] = body.get("username") or body.get("name")
+                        auth["email"] = body.get("email")
+                        save_auth_cache(self.config, auth)
+                    return body
+            if attempt == 0:
+                continue
+        raise AuthError(
+            f"Profile '{self.config.profile}' is not authenticated on Google Flow Music.",
+            hint="Run `gmusic auth login` to sign in.",
+        )
+
     # -------------------------------------------------------------------------
     # Billing & Quotas
     # -------------------------------------------------------------------------
@@ -252,32 +274,33 @@ class FlowMusicApiClient:
         }
 
     def resolve_user_id(self) -> str:
-        """Discover the signed-in user's internal Flow Music UUID."""
+        """Discover the signed-in user's internal Flow Music UUID via `/__api/users/me`."""
         auth = self._ensure_auth_material()
         if auth.get("user_id"):
             return str(auth["user_id"])
-        refreshed = verify_and_refresh_auth(
-            self.config,
-            headless=(self.config.browser_visibility != "headed"),
-            discover_user=True,
-        )
-        self._auth_cache = load_auth_cache(self.config)
-        uid = refreshed.get("user_id") or (self._auth_cache or {}).get("user_id")
-        if uid:
-            return str(uid)
-        raise ApiError(
-            "Could not automatically determine Flow Music user_id.",
-            hint="Open /library/my-songs once or pass an explicit clip ID.",
-        )
+        me = self.get_me()
+        return str(me["id"])
 
     def list_songs(self, *, limit: int = 20, public_only: bool = False) -> list[dict[str, Any]]:
-        """List songs in the user's library (`/library/my-songs`)."""
-        uid = self.resolve_user_id()
-        raw = self.request_json(
-            "GET",
-            f"/__api/clips/user/{uid}",
-            params={"limit": limit, "public_only": str(public_only).lower()},
-        )
+        """List songs in the user's library via `/__api/clips/auth-user` (fallback `/__api/clips/user/<uid>`)."""
+        raw: Any = None
+        if not public_only:
+            try:
+                raw = self.request_json(
+                    "GET",
+                    "/__api/clips/auth-user",
+                    params={"limit": limit},
+                )
+            except ApiError:
+                raw = None
+
+        if raw is None:
+            uid = self.resolve_user_id()
+            raw = self.request_json(
+                "GET",
+                f"/__api/clips/user/{uid}",
+                params={"limit": limit, "public_only": str(public_only).lower()},
+            )
         items: list[dict[str, Any]] = []
         candidates = (
             raw.get("clips")
@@ -449,7 +472,7 @@ class FlowMusicApiClient:
                     }
 
             # Last resort: click More options -> Download -> WAV/MP3/M4A with Playwright expect_download
-            more_btn = page.get_by_role("button", name="More options").first
+            more_btn = page.locator('button[aria-label*="More options" i]').first
             more_btn.click()
             page.get_by_text("Download", exact=False).first.hover()
             with page.expect_download(timeout=120_000) as dl_info:

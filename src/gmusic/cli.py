@@ -213,9 +213,10 @@ def auth_login(
     if _wants_json(as_json, output_format):
         _emit_json({"ok": True, **status})
     else:
+        who = status.get("username") or status.get("email") or cfg.profile
         credits = status.get("credits_remaining")
-        credit_str = f" ({credits} credits available)" if credits is not None else ""
-        click.echo(f"Authenticated profile '{cfg.profile}'{credit_str}.")
+        credit_str = f" | 剩余积分: {credits}" if credits is not None else ""
+        click.echo(f"✓ 登录成功: @{who} (profile: {cfg.profile}{credit_str})")
 
 
 @auth_group.command("status")
@@ -260,23 +261,27 @@ def auth_status(
         status = verify_and_refresh_auth(cfg, headless=(cfg.browser_visibility != "headed"))
     else:
         api = FlowMusicApiClient(cfg)
+        me = api.get_me()
         credits = api.get_credits()
         cached = load_auth_cache(cfg) or {}
         status = {
             "authenticated": True,
             "profile": cfg.profile,
             "profile_dir": str(cfg.profile_dir),
-            "user_id": cached.get("user_id"),
+            "user_id": str(me.get("id") or cached.get("user_id") or ""),
+            "username": me.get("username") or cached.get("username"),
+            "email": me.get("email") or cached.get("email"),
             "credits_remaining": credits.get("credits_remaining"),
             "tokens_remaining": credits.get("tokens_remaining"),
-            "has_bearer_token": bool((cached.get("headers") or {}).get("authorization")),
+            "cookie_count": len(cached.get("cookies") or {}),
         }
 
     if _wants_json(as_json, output_format):
         _emit_json({"ok": True, **status})
     else:
+        who = status.get("username") or status.get("email") or status.get("user_id") or "yes"
         click.echo(
-            f"Profile: {status['profile']} | Authenticated: yes | Credits: {status.get('credits_remaining')}"
+            f"Profile: {status['profile']} | Account: {who} | Credits: {status.get('credits_remaining')}"
         )
 
 
