@@ -144,6 +144,15 @@ def _handle_errors(fn: Callable[..., Any]) -> Callable[..., Any]:
                 if err.hint:
                     click.echo(f"Hint: {err.hint}", err=True)
             sys.exit(int(err.exit_code))
+        except Exception as exc:
+            from .errors import BrowserError
+
+            wrapped = BrowserError(str(exc))
+            if json_mode:
+                _emit_json(wrapped.to_dict())
+            else:
+                click.echo(f"Error [{wrapped.error_code}]: {wrapped.message}", err=True)
+            sys.exit(int(wrapped.exit_code))
 
     return _wrapped
 
@@ -906,10 +915,10 @@ def video_group() -> None:
 )
 @click.option(
     "--template",
-    type=click.Choice(["modern", "player", "simple"], case_sensitive=False),
+    type=click.Choice(["modern", "player", "simple", "ai"], case_sensitive=False),
     default="modern",
     show_default=True,
-    help="Visual template for Social video.",
+    help="Visual style: 'modern'|'player'|'simple' instant lyric visualizer MP4, or 'ai' (8s/15s AI hook video, 10 free/day).",
 )
 @click.option("--out", "out_path", type=click.Path(path_type=Path), default=None, help="Destination `.mp4` path.")
 @click.option("--max-credits", type=int, default=None, help="Maximum credit budget cap.")

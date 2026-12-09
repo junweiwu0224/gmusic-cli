@@ -4,7 +4,7 @@ build-backend = "hatchling.build"
 
 [project]
 name = "gmusic-cli"
-version = "0.1.1"
+version = "0.1.2"
 description = "CLI and AI Agent Skill for Google Flow Music (Lyria 3.5): compose, remix, split stems, generate music videos, and download lossless audio."
 readme = "README.md"
 license = "MIT"

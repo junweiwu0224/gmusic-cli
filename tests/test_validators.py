@@ -171,3 +171,22 @@ def test_stealth_chrome_launch_kwargs(tmp_path: Path) -> None:
     assert "--enable-automation" in login_kw["ignore_default_args"]
     assert "--password-store=basic" in login_kw["args"]
     assert "--disable-blink-features=AutomationControlled" in login_kw["args"]
+
+
+def test_extract_bearer_from_supabase_ssr_chunked_cookies() -> None:
+    import base64
+    import json
+
+    from gmusic.browser import extract_bearer_from_cookies
+
+    fake_jwt = "eyJhbGciOiJIUzI1NiIsInR5cCI6IkpXVCJ9.eyJzdWIiOiJiYjgwNjM1NyJ9.sig123456"
+    raw = "base64-" + base64.urlsafe_b64encode(
+        json.dumps({"access_token": fake_jwt, "token_type": "bearer"}).encode("utf-8")
+    ).decode("ascii").rstrip("=")
+    mid = len(raw) // 2
+    cookies = {
+        "sb-sb-auth-token.1": raw[mid:],
+        "sb-sb-auth-token.0": raw[:mid],
+        "theme": "dark",
+    }
+    assert extract_bearer_from_cookies(cookies) == f"Bearer {fake_jwt}"

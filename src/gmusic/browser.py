@@ -26,7 +26,7 @@ from collections.abc import Iterator
 from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any
-from urllib.parse import urlparse
+from urllib.parse import unquote, urlparse
 
 from playwright.sync_api import BrowserContext, Page, Request, sync_playwright
 
@@ -221,8 +221,52 @@ def _is_safe_to_probe_flow_api(context: BrowserContext) -> Page | None:
     return flow_page
 
 
+def extract_bearer_from_cookies(cookie_map: dict[str, str]) -> str | None:
+    """Extract `Bearer <access_token>` from `@supabase/ssr` chunked cookies (`sb-*-auth-token.0`, `.1`, ...)."""
+    import base64
+    import json
+
+    groups: dict[str, list[tuple[int, str]]] = {}
+    for name, val in cookie_map.items():
+        if "auth-token" not in name or not val:
+            continue
+        if "." in name:
+            base, suffix = name.rsplit(".", 1)
+            if suffix.isdigit():
+                groups.setdefault(base, []).append((int(suffix), val))
+                continue
+        groups.setdefault(name, []).append((-1, val))
+
+    for _base, parts in groups.items():
+        parts.sort(key=lambda item: item[0])
+        joined = unquote("".join(seg for _, seg in parts)).strip()
+        if not joined:
+            continue
+        raw_json = joined
+        if joined.startswith("base64-"):
+            b64_body = joined[len("base64-") :]
+            padding = "=" * (-len(b64_body) % 4)
+            try:
+                raw_json = base64.urlsafe_b64decode(b64_body + padding).decode("utf-8")
+            except Exception:
+                continue
+        try:
+            parsed = json.loads(raw_json)
+        except Exception:
+            continue
+        if isinstance(parsed, dict):
+            tok = (
+                parsed.get("access_token")
+                or (parsed.get("currentSession") or {}).get("access_token")
+                or (parsed.get("session") or {}).get("access_token")
+            )
+            if isinstance(tok, str) and len(tok) > 20:
+                return f"Bearer {tok}"
+    return None
+
+
 def _extract_supabase_bearer_in_page(page: Page) -> str | None:
-    """Extract `Bearer <access_token>` from Supabase Auth localStorage/cookies if present."""
+    """Extract `Bearer <access_token>` from Supabase Auth localStorage if present."""
     try:
         token = page.evaluate(
             """() => {
@@ -255,13 +299,18 @@ def _extract_supabase_bearer_in_page(page: Page) -> str | None:
 def _probe_flow_session_in_page(
     page: Page,
     captured_headers: dict[str, str] | None = None,
+    cookie_map: dict[str, str] | None = None,
 ) -> dict[str, Any] | None:
-    """Query `/__api/users/me` and `/__api/billing/credits` using Bearer token + cookies."""
+    """Query `/__api/users/me` and `/__api/billing/credits` using Supabase Bearer token + cookies."""
     headers = dict(captured_headers or {})
     if "authorization" not in {k.lower() for k in headers}:
-        sb_bearer = _extract_supabase_bearer_in_page(page)
-        if sb_bearer:
-            headers["authorization"] = sb_bearer
+        cookie_bearer = extract_bearer_from_cookies(cookie_map or {})
+        if cookie_bearer:
+            headers["authorization"] = cookie_bearer
+        else:
+            sb_bearer = _extract_supabase_bearer_in_page(page)
+            if sb_bearer:
+                headers["authorization"] = sb_bearer
 
     try:
         res = page.evaluate(
@@ -379,7 +428,10 @@ def interactive_login(
             page.wait_for_timeout(1500)
 
             # Check if this profile is ALREADY signed in
-            detected_info = _probe_flow_session_in_page(page, captured.headers)
+            init_cookies = {
+                c["name"]: c["value"] for c in ctx.cookies([FLOW_MUSIC_ORIGIN]) if c.get("name")
+            }
+            detected_info = _probe_flow_session_in_page(page, captured.headers, init_cookies)
             if not detected_info:
                 # Automatically click `Log in` -> `Continue with Google` so the user
                 # lands straight on Google's account chooser!
@@ -387,19 +439,35 @@ def interactive_login(
 
             deadline = time.monotonic() + float(login_timeout_sec)
             while detected_info is None and time.monotonic() < deadline:
+                # CRITICAL: Call a Playwright IPC method (`wait_for_timeout` + `ctx.cookies`)
+                # instead of `time.sleep()`! In Playwright sync_api, `time.sleep()` blocks
+                # the greenlet dispatcher so `p.url` and `ctx.on("request")` never update!
+                open_pages = [p for p in ctx.pages if not p.is_closed()]
+                if not open_pages:
+                    break
+                with contextlib.suppress(Exception):
+                    open_pages[0].wait_for_timeout(1000)
+
                 open_pages = [p for p in ctx.pages if not p.is_closed()]
                 if not open_pages:
                     break
 
+                live_cookies = {
+                    c["name"]: c["value"]
+                    for c in ctx.cookies([FLOW_MUSIC_ORIGIN])
+                    if c.get("name")
+                }
                 probe_page = _is_safe_to_probe_flow_api(ctx)
                 if probe_page is not None:
-                    # Do not disturb `/auth?...` while Supabase finishes exchanging OAuth tokens
-                    if "/auth?" not in (probe_page.url or "") and "#access_token=" not in (probe_page.url or ""):
-                        detected_info = _probe_flow_session_in_page(probe_page, captured.headers)
+                    cur_url = probe_page.url or ""
+                    if "/auth?" not in cur_url and "#access_token=" not in cur_url:
+                        detected_info = _probe_flow_session_in_page(
+                            probe_page,
+                            captured.headers,
+                            live_cookies,
+                        )
                         if detected_info:
                             break
-
-                time.sleep(1.2)
 
             if detected_info is not None and ctx is not None:
                 who = detected_info.get("username") or detected_info.get("email") or detected_info.get("user_id")
@@ -427,7 +495,9 @@ def interactive_login(
                         "email": detected_info.get("email"),
                     },
                 )
-                time.sleep(1.0)
+                # Pump Playwright IPC for 800ms so Chromium flushes SQLite cookie WAL to disk
+                with contextlib.suppress(Exception):
+                    page.wait_for_timeout(800)
         finally:
             if ctx is not None:
                 with contextlib.suppress(Exception):
@@ -542,7 +612,8 @@ class BrowserSession:
             self.context.on("request", self.captured.observe_request)
             pages = self.context.pages
             self.page = pages[0] if pages else self.context.new_page()
-            self.page.set_default_timeout(self.config.timeout_sec * 1000)
+            # Keep UI action timeouts fast (15s); `config.timeout_sec` applies to generation polling.
+            self.page.set_default_timeout(15_000)
             return self
         except Exception as exc:
             self._cleanup()
@@ -551,14 +622,20 @@ class BrowserSession:
             raise BrowserError(f"Failed to launch Google Chrome context: {exc}") from exc
 
     def persist_captured_auth(self) -> dict[str, Any]:
-        """Export cookies + captured `/__api/` metadata into the `0600` local cache."""
+        """Export cookies + Supabase Bearer header into the `0600` local cache."""
         if not self.context:
             return {}
         cookies_raw = self.context.cookies([FLOW_MUSIC_ORIGIN])
         cookie_map = {c["name"]: c["value"] for c in cookies_raw if c.get("name")}
+        headers = dict(self.captured.headers)
+        if "authorization" not in {k.lower() for k in headers}:
+            cookie_bearer = extract_bearer_from_cookies(cookie_map)
+            if cookie_bearer:
+                headers["authorization"] = cookie_bearer
+                self.captured.headers["authorization"] = cookie_bearer
         payload: dict[str, Any] = {
             "profile": self.config.profile,
-            "headers": dict(self.captured.headers),
+            "headers": headers,
             "cookies": cookie_map,
             "user_id": self.captured.user_id,
             "username": self.captured.username,
@@ -571,6 +648,7 @@ class BrowserSession:
     def ensure_authenticated(self, target_path: str = "/session") -> Page:
         """Navigate to Flow Music and verify signed-in state via `/__api/users/me` in <1.5s."""
         assert self.page is not None
+        assert self.context is not None
         url = (
             target_path
             if target_path.startswith("http")
@@ -581,7 +659,12 @@ class BrowserSession:
         info: dict[str, Any] | None = None
         deadline = time.monotonic() + 8.0
         while time.monotonic() < deadline:
-            info = _probe_flow_session_in_page(self.page, self.captured.headers)
+            cookie_map = {
+                c["name"]: c["value"]
+                for c in self.context.cookies([FLOW_MUSIC_ORIGIN])
+                if c.get("name")
+            }
+            info = _probe_flow_session_in_page(self.page, self.captured.headers, cookie_map)
             if info:
                 break
             self.page.wait_for_timeout(400)
@@ -632,7 +715,13 @@ def verify_and_refresh_auth(
     _ = discover_user
     with BrowserSession(config, headless=headless) as session:
         page = session.ensure_authenticated("/session")
-        info = _probe_flow_session_in_page(page, session.captured.headers)
+        assert session.context is not None
+        cookie_map = {
+            c["name"]: c["value"]
+            for c in session.context.cookies([FLOW_MUSIC_ORIGIN])
+            if c.get("name")
+        }
+        info = _probe_flow_session_in_page(page, session.captured.headers, cookie_map)
         if not info:
             raise AuthError(
                 f"Profile '{config.profile}' is not signed in to Google Flow Music.",

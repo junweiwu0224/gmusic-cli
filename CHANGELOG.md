@@ -5,6 +5,18 @@ All notable changes to `gmusic-cli` will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [0.1.2] - 2026-12-09
+
+### Fixed (End-to-End Live Production Verification)
+- **Playwright Sync IPC Pump & `@supabase/ssr` Chunked Cookie Decoder (`gmusic auth login`)**:
+  - Replaced `time.sleep()` inside the synchronous Playwright login polling loop with `page.wait_for_timeout()` + `ctx.cookies()` IPC calls so `page.url` navigation events from `accounts.google.com` back to `www.flowmusic.app` update in real time and Chrome closes automatically upon sign-in.
+  - Added `extract_bearer_from_cookies()` to decode `@supabase/ssr` chunked `base64-` session cookies (`sb-sb-auth-token.0`, `sb-sb-auth-token.1`, ...) directly into `Authorization: Bearer <access_token>`.
+- **Compose, Remix, Stems & Video Live E2E Hardening (`driver.py`, `api.py`)**:
+  - Parsed string `duration.value` (`"72.56..."`) and lowercase `"completed"` status in `/__api/clips`, and seeded `_ClipTracker` baselines from `/__api/clips/auth-user` with `author_id` filtering so mini-player tracks never shadow newly generated clips.
+  - Scoped visible Compose `Title` (`textarea[maxlength="100"]:visible`) and single-column `BPM`/`Length`/`Seed` inputs so adjacent controls never collide.
+  - Targeted `main button[aria-haspopup="menu"]:visible` and top-level `main button[aria-label="Remix"]:visible` on `/song/<id>` (avoiding bottom mini-player collisions and nested Radix submenu hover loss).
+  - Updated `gmusic video social` to support instant `modern|player|simple` 9:16 H.264 MP4 visualizer export as well as `ai` (8s/15s AI hook videos, 10 free/day).
+
 ## [0.1.1] - 2026-12-09
 
 ### Fixed

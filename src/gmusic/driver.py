@@ -50,10 +50,12 @@ def _log(msg: str) -> None:
 
 
 class _ClipTracker:
-    """Tracks pre-existing vs newly minted clip UUIDs across DOM and `/__api/clips` responses."""
+    """Tracks pre-existing vs newly minted clip UUIDs across library API, DOM, and `/__api/clips`."""
 
-    def __init__(self, page: Page) -> None:
+    def __init__(self, page: Page, api: FlowMusicApiClient | None = None) -> None:
         self.page = page
+        self.api = api
+        self.expected_user_id: str | None = None
         self.baseline_ids: set[str] = set()
         self.discovered_ids: list[str] = []
         self.stem_records: list[dict[str, Any]] = []
@@ -61,6 +63,13 @@ class _ClipTracker:
 
     def snapshot_baseline(self) -> None:
         self.baseline_ids.update(self._dom_song_ids())
+        if self.api is not None:
+            with contextlib.suppress(Exception):
+                self.expected_user_id = self.api.resolve_user_id()
+            with contextlib.suppress(Exception):
+                for item in self.api.list_songs(limit=100):
+                    if item.get("clip_id"):
+                        self.baseline_ids.add(str(item["clip_id"]).lower())
         self.page.on("response", self._on_response)
 
     def _dom_song_ids(self) -> list[str]:
@@ -94,11 +103,24 @@ class _ClipTracker:
                 body = response.json()
                 clips = body.get("clips") if isinstance(body, dict) else None
                 if isinstance(clips, dict):
-                    for cid in clips:
+                    for cid, obj in clips.items():
+                        if (
+                            self.expected_user_id
+                            and isinstance(obj, dict)
+                            and obj.get("author_id")
+                            and str(obj.get("author_id")) != self.expected_user_id
+                        ):
+                            continue
                         self._record_candidate(str(cid))
                 elif isinstance(clips, list):
                     for item in clips:
                         if isinstance(item, dict) and item.get("id"):
+                            if (
+                                self.expected_user_id
+                                and item.get("author_id")
+                                and str(item.get("author_id")) != self.expected_user_id
+                            ):
+                                continue
                             self._record_candidate(str(item["id"]))
             elif "/__api/music-video" in url or "/__api/music-videos" in url:
                 body = response.json()
@@ -132,17 +154,30 @@ class _ClipTracker:
             for dom_id in self._dom_song_ids():
                 self._record_candidate(dom_id)
 
+            with contextlib.suppress(Exception):
+                for recent in api.list_songs(limit=15):
+                    rcid = recent.get("clip_id")
+                    if rcid:
+                        self._record_candidate(str(rcid))
+
             pending_ids = [cid for cid in self.discovered_ids if cid not in completed]
             if pending_ids:
                 with contextlib.suppress(Exception):
                     clips_map = api.get_clips(pending_ids)
                     for cid, raw in clips_map.items():
+                        if (
+                            self.expected_user_id
+                            and raw.get("author_id")
+                            and str(raw.get("author_id")) != self.expected_user_id
+                        ):
+                            self.baseline_ids.add(cid)
+                            continue
                         summary = api.normalize_clip_summary(raw)
                         status = str(summary.get("status") or "").upper()
                         dur = summary.get("duration_s")
-                        if status in {"FAILED", "ERROR"}:
+                        if status in {"FAILED", "ERROR", "CANCELLED", "CANCELED"}:
                             raise BrowserError(f"Flow Music generation failed for clip {cid}.")
-                        if status == "COMPLETE" or (isinstance(dur, (int, float)) and dur > 0):
+                        if status in {"COMPLETE", "COMPLETED"} and isinstance(dur, (int, float)) and dur > 0:
                             completed[cid] = summary
 
             if len(completed) >= expected_count:
@@ -155,6 +190,15 @@ class _ClipTracker:
             f"Timed out after {timeout_sec}s waiting for Flow Music audio generation to complete.",
             hint="Check `gmusic songs list` in a moment or increase `GMUSIC_TIMEOUT_SEC`.",
         )
+
+
+def _open_song_more_menu(page: Page) -> None:
+    """Open the target song's own `...` menu inside `<main>` (avoiding the bottom mini-player)."""
+    page.wait_for_timeout(800)
+    menu_btn = page.locator('main button[aria-haspopup="menu"]:visible').first
+    menu_btn.wait_for(state="visible", timeout=10_000)
+    menu_btn.click()
+    page.wait_for_timeout(300)
 
 
 def _is_switch_checked(locator: Locator) -> bool:
@@ -174,19 +218,27 @@ def _set_switch(locator: Locator, desired: bool) -> None:
 
 
 def _fill_labeled_field(page: Page, label_text: str, value: str) -> None:
-    """Fill an input located inside or next to a label container (e.g. BPM, Length, Seed, Start:)."""
+    """Fill a visible input located inside or next to a visible label (e.g. BPM, Length, Seed, Start:)."""
     filled = page.evaluate(
         """({ labelText, val }) => {
             const norm = (s) => (s || '').trim().replace(/:$/, '').toLowerCase();
+            const isVis = (node) => {
+                if (!node) return false;
+                const r = node.getBoundingClientRect();
+                return r.width > 0 && r.height > 0;
+            };
             const target = norm(labelText);
             const nodes = Array.from(document.querySelectorAll('span, div, label'));
             for (const el of nodes) {
-                if (el.children.length > 1) continue;
+                if (el.children.length > 1 || !isVis(el)) continue;
                 if (norm(el.textContent) === target) {
                     let container = el.parentElement;
                     for (let depth = 0; depth < 4 && container; depth++) {
-                        const input = container.querySelector('input:not([type="file"]):not([type="hidden"]), textarea');
-                        if (input && !input.disabled) {
+                        const candidates = Array.from(
+                            container.querySelectorAll('input:not([type="file"]):not([type="hidden"]), textarea')
+                        ).filter(i => !i.disabled && isVis(i));
+                        if (candidates.length === 1) {
+                            const input = candidates[0];
                             input.focus();
                             const proto = input.tagName === 'TEXTAREA'
                                 ? window.HTMLTextAreaElement.prototype
@@ -201,6 +253,9 @@ def _fill_labeled_field(page: Page, label_text: str, value: str) -> None:
                             input.dispatchEvent(new Event('change', { bubbles: true }));
                             input.blur();
                             return true;
+                        }
+                        if (candidates.length > 1) {
+                            break;
                         }
                         container = container.parentElement;
                     }
@@ -234,7 +289,7 @@ def _set_range_slider(page: Page, value: float) -> None:
         return
 
     # Flow Music uses Radix UI `[role="slider"]` (min=0, max=1, step=0.01, default=0.5)
-    slider = page.locator('[role="slider"]').first
+    slider = page.locator('[role="slider"]:visible').first
     if slider.count() > 0:
         slider.scroll_into_view_if_needed()
         slider.focus()
@@ -268,23 +323,25 @@ def generate_song(
 
     with BrowserSession(config) as session:
         page = session.ensure_authenticated("/session?t=true")
-        sound_box = page.locator('textarea[aria-label="Sound description"]').first
-        if not sound_box.is_visible():
-            toggle_btn = page.locator('button[aria-label*="compose panel" i]').first
+        page.wait_for_timeout(800)
+        sound_box = page.locator('textarea[aria-label="Sound description"]:visible').first
+        if sound_box.count() == 0:
+            toggle_btn = page.locator('button[aria-label*="compose panel" i]:visible').first
             toggle_btn.click()
+            sound_box = page.locator('textarea[aria-label="Sound description"]:visible').first
             sound_box.wait_for(state="visible", timeout=10_000)
 
-        tracker = _ClipTracker(page)
+        tracker = _ClipTracker(page, api)
         tracker.snapshot_baseline()
 
         # 1. Lyrics & Instrumental toggle
-        inst_switch = page.locator('[aria-label="Toggle instrumental mode"]').first
+        inst_switch = page.locator('[aria-label="Toggle instrumental mode"]:visible').first
         if req.instrumental:
             _set_switch(inst_switch, True)
         else:
             _set_switch(inst_switch, False)
             if req.lyrics:
-                lyrics_box = page.locator('textarea[aria-label="Lyrics"]').first
+                lyrics_box = page.locator('textarea[aria-label="Lyrics"]:visible').first
                 lyrics_box.fill(req.lyrics)
 
         # 2. Sound description
@@ -298,7 +355,7 @@ def generate_song(
             or req.model != "lyria-3.5"
         )
         if needs_advanced:
-            adv_switch = page.locator('[aria-label="Toggle advanced sound mode"]').first
+            adv_switch = page.locator('[aria-label="Toggle advanced sound mode"]:visible').first
             _set_switch(adv_switch, True)
             page.wait_for_timeout(300)
 
@@ -322,19 +379,18 @@ def generate_song(
 
         # 4. Optional Details (Title, Cover Image, Prompt Image)
         if req.title or req.cover_image or req.cover_prompt:
-            expand_details = page.locator('button[aria-label="Expand Details section"]').first
-            if expand_details.count() > 0 and expand_details.is_visible():
+            expand_details = page.locator('button[aria-label="Expand Details section"]:visible').first
+            if expand_details.count() > 0:
+                expand_details.scroll_into_view_if_needed()
                 expand_details.click()
-                page.wait_for_timeout(250)
+                page.wait_for_timeout(300)
 
             if req.title:
                 title_input = page.locator(
-                    'input[placeholder*="title" i], input[aria-label*="Title" i], input[maxlength="100"]'
-                ).first
-                if title_input.count() > 0 and title_input.is_visible():
-                    title_input.fill(req.title)
-                else:
-                    _fill_labeled_field(page, "Title", req.title)
+                    'textarea[maxlength="100"]:visible, input[maxlength="100"]:visible'
+                ).last
+                title_input.scroll_into_view_if_needed()
+                title_input.fill(req.title)
 
             if req.cover_image:
                 hidden_img = page.locator('input[type="file"][accept*="image"]').last
@@ -411,7 +467,7 @@ def run_producer(
 
     with BrowserSession(config) as session:
         page = session.ensure_authenticated(target)
-        tracker = _ClipTracker(page)
+        tracker = _ClipTracker(page, api)
         tracker.snapshot_baseline()
 
         # Apply Chat Settings if requested
@@ -473,33 +529,44 @@ def run_producer(
         if req.prompt:
             _log("Sending message to Flow Music Producer...")
             chat_box = page.locator(
-                'textarea[aria-label="Chat message"], [role="textbox"][aria-label="Chat message"], textarea[placeholder*="Producer" i]'
+                'textarea[aria-label="Chat message"]:visible, [role="textbox"][aria-label="Chat message"]:visible, textarea[placeholder*="Producer" i]:visible'
             ).first
             chat_box.fill(req.prompt)
-            send_btn = page.get_by_role("button", name=re.compile("Send message", re.I)).first
+            send_btn = page.locator('button[aria-label*="Send message" i]:visible').first
             if send_btn.count() > 0 and send_btn.is_enabled():
                 send_btn.click()
             else:
                 chat_box.press("Enter")
 
-            # Wait for conversation URL hydration and potential generated clips
-            deadline = time.monotonic() + min(config.timeout_sec, 180)
-            while time.monotonic() < deadline:
-                page.wait_for_timeout(2500)
+            if req.download_tracks:
+                generated_clips = tracker.poll_new_completed_clips(
+                    api,
+                    expected_count=1,
+                    timeout_sec=config.timeout_sec,
+                )
                 current_url = page.url
-                for dom_id in tracker._dom_song_ids():
-                    tracker._record_candidate(dom_id)
-                if tracker.discovered_ids:
-                    generated_clips = tracker.poll_new_completed_clips(
-                        api,
-                        expected_count=len(tracker.discovered_ids),
-                        timeout_sec=max(30, int(deadline - time.monotonic())),
-                    )
-                    break
-                # Check if Producer finished streaming a text-only response
-                busy = page.locator('button[aria-label*="Stop" i]').count() > 0
-                if not busy and "/session/" in current_url:
-                    break
+            else:
+                started_wait = time.monotonic()
+                deadline = started_wait + min(config.timeout_sec, 180)
+                while time.monotonic() < deadline:
+                    page.wait_for_timeout(3000)
+                    current_url = page.url
+                    for dom_id in tracker._dom_song_ids():
+                        tracker._record_candidate(dom_id)
+                    with contextlib.suppress(Exception):
+                        for recent in api.list_songs(limit=10):
+                            if recent.get("clip_id"):
+                                tracker._record_candidate(str(recent["clip_id"]))
+                    if tracker.discovered_ids:
+                        generated_clips = tracker.poll_new_completed_clips(
+                            api,
+                            expected_count=len(tracker.discovered_ids),
+                            timeout_sec=max(30, int(deadline - time.monotonic())),
+                        )
+                        break
+                    busy = page.locator('button[aria-label*="Stop" i]:visible').count() > 0
+                    if not busy and "/session/" in current_url and (time.monotonic() - started_wait) >= 12.0:
+                        break
 
             with contextlib.suppress(Exception):
                 reply_excerpt = page.locator("main").inner_text()[-1200:].strip()
@@ -573,17 +640,25 @@ def remix_song(
 
     with BrowserSession(config) as session:
         page = session.ensure_authenticated(f"/song/{req.clip_id}")
-        tracker = _ClipTracker(page)
+        tracker = _ClipTracker(page, api)
         tracker.snapshot_baseline()
         tracker.baseline_ids.add(req.clip_id)
 
-        # Open More options -> Remix -> <Mode>
-        more_btn = page.locator('button[aria-label*="More options" i]').first
-        more_btn.click()
-        page.get_by_text("Remix", exact=True).first.hover()
-        page.wait_for_timeout(250)
-        page.get_by_text(mode_menu_label, exact=True).first.click()
+        # Open target song's top-level Remix menu directly (avoids nested hover submenu dismissal)
         page.wait_for_timeout(800)
+        remix_btn = page.locator('main button[aria-label="Remix"]:visible').first
+        if remix_btn.count() > 0:
+            remix_btn.click()
+            page.wait_for_timeout(300)
+        else:
+            _open_song_more_menu(page)
+            rem_item = page.locator('[role="menuitem"]:has-text("Remix"):visible').first
+            rem_item.focus()
+            page.keyboard.press("ArrowRight")
+            page.wait_for_timeout(300)
+
+        page.locator(f'[role="menuitem"]:has-text("{mode_menu_label}"):visible').first.click()
+        page.wait_for_timeout(900)
 
         if req.mode == "variation":
             _log("Triggered Variation (--yes confirmed); waiting for new clip...")
@@ -599,7 +674,21 @@ def remix_song(
                     _set_switch(loop_switch, True)
             dialog.get_by_role("button", name="Trim", exact=True).click()
         else:
-            # Cover / Extend / Replace open inside the right-hand session panel
+            # Cover / Extend / Replace navigate to `/session?t=true` with the right-hand Remix panel
+            page.wait_for_timeout(1200)
+            inst_box = page.locator(
+                'textarea[aria-label="Instruction"]:visible, input[aria-label="Instruction"]:visible, [role="textbox"][aria-label="Instruction"]:visible'
+            ).first
+            if inst_box.count() == 0:
+                toggle_btn = page.locator('button[aria-label*="compose panel" i]:visible').first
+                if toggle_btn.count() > 0:
+                    toggle_btn.click()
+                    page.wait_for_timeout(600)
+                inst_box = page.locator(
+                    'textarea[aria-label="Instruction"]:visible, input[aria-label="Instruction"]:visible, [role="textbox"][aria-label="Instruction"]:visible'
+                ).first
+                inst_box.wait_for(state="visible", timeout=10_000)
+
             if req.mode == "cover":
                 _set_range_slider(page, req.strength)
             elif req.mode == "extend":
@@ -615,16 +704,13 @@ def remix_song(
                     page.keyboard.press("Escape")
                     page.wait_for_timeout(200)
             elif req.mode == "replace":
-                add_region_btn = page.locator('button[aria-label="Add region"]').first
+                add_region_btn = page.locator('button[aria-label="Add region"]:visible').first
                 for idx, (_start_s, _end_s) in enumerate(req.regions):
                     if idx > 0 and add_region_btn.count() > 0 and add_region_btn.is_enabled():
                         add_region_btn.click()
                         page.wait_for_timeout(200)
 
             if req.instruction:
-                inst_box = page.locator(
-                    'textarea[aria-label="Instruction"], input[aria-label="Instruction"], [role="textbox"][aria-label="Instruction"]'
-                ).first
                 inst_box.fill(req.instruction)
 
             if req.lyrics:
@@ -636,19 +722,22 @@ def remix_song(
                 lyrics_box.fill(req.lyrics)
 
             if req.seed is not None:
-                expand_adv = page.locator('button[aria-label="Expand Advanced section"]').first
-                if expand_adv.count() > 0 and expand_adv.is_visible():
+                expand_adv = page.locator('button[aria-label="Expand Advanced section"]:visible').first
+                if expand_adv.count() > 0:
+                    expand_adv.scroll_into_view_if_needed()
                     expand_adv.click()
                     page.wait_for_timeout(250)
                 _fill_labeled_field(page, "Seed", str(req.seed))
 
             if req.title:
-                expand_det = page.locator('button[aria-label="Expand Details section"]').first
-                if expand_det.count() > 0 and expand_det.is_visible():
+                expand_det = page.locator('button[aria-label="Expand Details section"]:visible').first
+                if expand_det.count() > 0:
+                    expand_det.scroll_into_view_if_needed()
                     expand_det.click()
                     page.wait_for_timeout(250)
-                title_in = page.locator('input[maxlength="100"], input[placeholder*="title" i]').last
+                title_in = page.locator('textarea[maxlength="100"]:visible, input[maxlength="100"]:visible').last
                 if title_in.count() > 0:
+                    title_in.scroll_into_view_if_needed()
                     title_in.fill(req.title)
 
             submit_btn = page.get_by_role("button", name="Generate", exact=True).last
@@ -713,20 +802,17 @@ def split_stems(
 
     with BrowserSession(config) as session:
         page = session.ensure_authenticated(f"/song/{req.clip_id}")
-        tracker = _ClipTracker(page)
+        tracker = _ClipTracker(page, api)
         tracker.snapshot_baseline()
         tracker.baseline_ids.add(req.clip_id)
 
-        more_btn = page.locator('button[aria-label*="More options" i]').first
-        more_btn.click()
-        page.wait_for_timeout(250)
-
-        split_item = page.get_by_text(re.compile("Split stems|Get stems", re.I)).first
-        if split_item.count() > 0 and split_item.is_visible():
+        _open_song_more_menu(page)
+        split_item = page.locator('[role="menuitem"]:has-text("Split stems"):visible').first
+        if split_item.count() > 0:
             split_item.click()
         else:
-            page.get_by_text("Download", exact=False).first.hover()
-            page.wait_for_timeout(200)
+            page.locator('[role="menuitem"]:has-text("Download"):visible').first.hover()
+            page.wait_for_timeout(250)
             page.get_by_text(re.compile("Get stems|Split stems", re.I)).first.click()
 
         _log(f"Splitting 4 stems (vocals, drums, bass, other) for {req.clip_id[:8]}...")
@@ -808,80 +894,98 @@ def create_video(
 
     with BrowserSession(config) as session:
         page = session.ensure_authenticated(f"/song/{req.clip_id}")
-        tracker = _ClipTracker(page)
+        tracker = _ClipTracker(page, api)
         tracker.snapshot_baseline()
 
-        more_btn = page.locator('button[aria-label*="More options" i]').first
-        more_btn.click()
-        page.wait_for_timeout(250)
-
-        create_vid = page.get_by_text("Create video", exact=False).first
-        if create_vid.count() > 0 and create_vid.is_visible():
-            create_vid.hover()
-            page.wait_for_timeout(250)
-
-        target_menu = "Social video" if req.mode == "social" else "Music video"
-        menu_item = page.get_by_text(target_menu, exact=False).first
-        menu_item.click()
-        page.wait_for_timeout(600)
+        _open_song_more_menu(page)
+        page.locator('[role="menuitem"]:has-text("Create video"):visible').first.click()
+        dialog = page.locator('[role="dialog"]:visible').last
+        dialog.wait_for(state="visible", timeout=10_000)
+        page.wait_for_timeout(400)
 
         if req.mode == "social":
-            # Select length (8s or 15s) and template (Modern / Player / Simple) if dialog options appear
-            len_btn = page.get_by_role(
-                "button", name=re.compile(rf"\b{req.length_s}\s*s\b", re.I)
-            ).first
-            if len_btn.count() > 0 and len_btn.is_visible():
-                len_btn.click()
-
-            tpl_label = req.template.capitalize()
-            tpl_btn = page.get_by_text(tpl_label, exact=True).first
-            if tpl_btn.count() > 0 and tpl_btn.is_visible():
-                tpl_btn.click()
-
-            action_btn = page.get_by_role(
-                "button", name=re.compile(r"Create|Generate|Export|Download", re.I)
-            ).last
-            if action_btn.count() > 0 and action_btn.is_visible():
+            if req.template in {"modern", "player", "simple"}:
+                tpl_label = req.template.capitalize()
+                _log(f"Rendering '{tpl_label}' Social video card for {req.clip_id[:8]}...")
+                card = dialog.locator(f'div.cursor-pointer:has-text("{tpl_label}")').last
                 try:
-                    with page.expect_download(timeout=20_000) as dl_info:
-                        action_btn.click()
+                    with page.expect_download(timeout=45_000) as dl_info:
+                        card.click()
                     dest.parent.mkdir(parents=True, exist_ok=True)
                     dl_info.value.save_as(str(dest))
                     saved_via_download = True
                 except Exception:
-                    pass
+                    vid_src = page.evaluate(
+                        """() => {
+                            const v = document.querySelector('[role="dialog"] video, video');
+                            return v ? (v.currentSrc || v.src || null) : null;
+                        }"""
+                    )
+                    if vid_src and str(vid_src).startswith("http"):
+                        discovered_video_url = str(vid_src)
+            else:
+                # AI Hook Social video (`8s` or `15s`, 10 free/day)
+                len_btn = dialog.get_by_role("button", name=f"{req.length_s}s", exact=True).first
+                if len_btn.count() > 0:
+                    len_btn.click()
+                    page.wait_for_timeout(200)
+                social_card = dialog.locator('div.cursor-pointer:has-text("Social video")').first
+                social_card.click()
+                page.wait_for_timeout(1000)
         else:
+            # Full AI Music Video
+            mv_card = dialog.locator('div.cursor-pointer:has-text("Music video")').first
+            mv_card.click()
+            page.wait_for_timeout(800)
+            onboard_btn = page.locator(
+                '[role="dialog"] button:has-text("Continue"), [role="dialog"] button:has-text("Create"), [role="dialog"] button:has-text("Start"), [role="dialog"] button:has-text("Got it")'
+            ).first
+            if onboard_btn.count() > 0 and onboard_btn.is_visible():
+                onboard_btn.click()
+                page.wait_for_timeout(1000)
             if req.prompt:
-                prompt_box = page.locator("textarea, input[type='text']").last
-                if prompt_box.count() > 0 and prompt_box.is_visible():
-                    prompt_box.fill(req.prompt)
-            submit_btn = page.get_by_role(
-                "button", name=re.compile(r"Create|Generate|Direct|Start", re.I)
-            ).last
-            if submit_btn.count() > 0 and submit_btn.is_visible():
-                submit_btn.click()
+                chat_box = page.locator('textarea[aria-label="Chat message"]:visible').first
+                if chat_box.count() > 0:
+                    chat_box.fill(req.prompt)
+                    send_btn = page.get_by_role("button", name=re.compile("Send message", re.I)).first
+                    if send_btn.count() > 0 and send_btn.is_enabled():
+                        send_btn.click()
 
-        if not saved_via_download:
+        if not saved_via_download and not discovered_video_url:
             _log(f"Waiting for Flow Music {req.mode} video render...")
             deadline = time.monotonic() + config.timeout_sec
             while time.monotonic() < deadline:
                 if tracker.video_urls:
                     discovered_video_url = tracker.video_urls[-1]
                     break
+                vid_src = page.evaluate(
+                    """() => {
+                        const v = document.querySelector('[role="dialog"] video, main video');
+                        const src = v ? (v.currentSrc || v.src || '') : '';
+                        return src.startsWith('http') ? src : null;
+                    }"""
+                )
+                if vid_src:
+                    discovered_video_url = str(vid_src)
+                    break
                 with contextlib.suppress(Exception):
                     latest = api.list_music_videos(limit=10)
                     for rec in _extract_video_records(latest):
                         vid_id = str(rec.get("id") or "")
-                        v_url = rec.get("video_url") or rec.get("url") or rec.get("download_url")
+                        v_url = (
+                            rec.get("final_video_url")
+                            or rec.get("video_url")
+                            or rec.get("url")
+                            or rec.get("download_url")
+                        )
                         if vid_id and vid_id not in baseline_video_ids and v_url:
                             discovered_video_id = vid_id
                             discovered_video_url = str(v_url)
                             break
                     if discovered_video_url:
                         break
-                # Check if a Download button appeared in dialog
-                dl_btn = page.get_by_role("button", name=re.compile("^Download$", re.I)).last
-                if dl_btn.count() > 0 and dl_btn.is_visible() and dl_btn.is_enabled():
+                dl_btn = page.locator('[role="dialog"] button:has-text("Download"):visible').last
+                if dl_btn.count() > 0 and dl_btn.is_enabled():
                     with page.expect_download(timeout=60_000) as dl_info:
                         dl_btn.click()
                     dest.parent.mkdir(parents=True, exist_ok=True)
@@ -993,10 +1097,12 @@ def edit_song_details(
     cid = parse_clip_ref(clip_ref)
     with BrowserSession(config) as session:
         page = session.ensure_authenticated(f"/song/{cid}")
-        page.locator('button[aria-label*="More options" i]').first.click()
-        page.get_by_text("Details", exact=False).first.hover()
-        page.wait_for_timeout(200)
-        page.get_by_text("Edit details", exact=False).first.click()
+        _open_song_more_menu(page)
+        det_item = page.locator('[role="menuitem"]:has-text("Details"):visible').first
+        det_item.focus()
+        page.keyboard.press("ArrowRight")
+        page.wait_for_timeout(250)
+        page.locator('[role="menuitem"]:has-text("Edit details"):visible').first.click()
 
         dialog = page.get_by_role("dialog").last
         dialog.wait_for(state="visible", timeout=10_000)
@@ -1051,11 +1157,15 @@ def set_song_privacy(
 
     with BrowserSession(config) as session:
         page = session.ensure_authenticated(f"/song/{cid}")
-        page.locator('button[aria-label*="More options" i]').first.click()
-        page.get_by_text("Details", exact=False).first.hover()
-        page.wait_for_timeout(200)
-        page.get_by_text("Privacy", exact=False).first.hover()
-        page.wait_for_timeout(200)
+        _open_song_more_menu(page)
+        det_item = page.locator('[role="menuitem"]:has-text("Details"):visible').first
+        det_item.focus()
+        page.keyboard.press("ArrowRight")
+        page.wait_for_timeout(250)
+        priv_item = page.locator('[role="menuitem"]:has-text("Privacy"):visible').first
+        priv_item.focus()
+        page.keyboard.press("ArrowRight")
+        page.wait_for_timeout(250)
 
         if allow_remix is not None:
             remix_switch = page.get_by_role("switch").first

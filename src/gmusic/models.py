@@ -25,7 +25,7 @@ GhostwriterTier = Literal["standard", "pro"]
 ProducerTier = Literal["standard", "fast"]
 RemixMode = Literal["cover", "extend", "replace", "trim", "use-prompt", "variation"]
 VideoMode = Literal["social", "music-video"]
-SocialTemplate = Literal["modern", "player", "simple"]
+SocialTemplate = Literal["modern", "player", "simple", "ai"]
 PrivacyLevel = Literal["only-me", "link-only", "public"]
 
 MODEL_UI_LABELS: dict[str, str] = {

@@ -131,10 +131,26 @@ class FlowMusicApiClient:
             if resp.status_code == 200 and resp.content:
                 body = resp.json()
                 if isinstance(body, dict) and body.get("id"):
-                    if not auth.get("user_id") or not auth.get("username"):
-                        auth["user_id"] = str(body["id"])
-                        auth["username"] = body.get("username") or body.get("name")
-                        auth["email"] = body.get("email")
+                    uid = str(body["id"])
+                    if not body.get("username"):
+                        try:
+                            uname_res = self.request_json(
+                                "POST",
+                                "/__api/usernames/get",
+                                json_body={"user_ids": [uid]},
+                            )
+                            if isinstance(uname_res, dict):
+                                mapped = (uname_res.get("usernames") or uname_res).get(uid)
+                                if isinstance(mapped, str) and mapped:
+                                    body["username"] = mapped
+                        except Exception:
+                            pass
+                    if not auth.get("user_id") or (body.get("username") and not auth.get("username")):
+                        auth["user_id"] = uid
+                        if body.get("username"):
+                            auth["username"] = body["username"]
+                        if body.get("email"):
+                            auth["email"] = body["email"]
                         save_auth_cache(self.config, auth)
                     return body
             if attempt == 0:
@@ -152,9 +168,15 @@ class FlowMusicApiClient:
         """Fetch live credit & token balance (`1 credit = 12 tokens`) from `/__api/billing/credits`."""
         raw = self.request_json("GET", "/__api/billing/credits")
         data = raw.get("data") or {}
+        cr = data.get("credits_remaining")
+        tk = data.get("tokens_remaining")
+        if isinstance(cr, float) and cr.is_integer():
+            cr = int(cr)
+        if isinstance(tk, float) and tk.is_integer():
+            tk = int(tk)
         return {
-            "credits_remaining": data.get("credits_remaining"),
-            "tokens_remaining": data.get("tokens_remaining"),
+            "credits_remaining": cr,
+            "tokens_remaining": tk,
             "tokens_per_credit": 12,
             "transactions": raw.get("add_token_transactions") or [],
         }
@@ -230,11 +252,18 @@ class FlowMusicApiClient:
         cid = str(clip.get("id") or "")
         dur_obj = clip.get("duration")
         if isinstance(dur_obj, dict):
-            duration_s = dur_obj.get("value")
+            raw_dur = dur_obj.get("value")
             status = dur_obj.get("status")
         else:
-            duration_s = dur_obj
+            raw_dur = dur_obj
             status = clip.get("status")
+
+        parsed_dur: float | None = None
+        if raw_dur is not None:
+            try:
+                parsed_dur = round(float(raw_dur), 2)
+            except (TypeError, ValueError):
+                parsed_dur = None
 
         lyrics_obj = clip.get("lyrics")
         lyrics_text = None
@@ -250,7 +279,10 @@ class FlowMusicApiClient:
         operation = clip.get("operation") or {}
         sound_prompt = (
             clip.get("sound_prompt")
+            or clip.get("user_style_prompt")
             or operation.get("sound_prompt")
+            or clip.get("medium_description")
+            or clip.get("short_description")
             or clip.get("prompt")
         )
         title = clip.get("title") or clip.get("name") or operation.get("title") or "Untitled"
@@ -258,18 +290,27 @@ class FlowMusicApiClient:
         return {
             "clip_id": cid,
             "title": title,
-            "status": status or "COMPLETE",
-            "duration_s": round(float(duration_s), 2) if isinstance(duration_s, (int, float)) else None,
+            "status": status or "completed",
+            "duration_s": parsed_dur,
+            "privacy": clip.get("privacy"),
+            "has_vocals": clip.get("has_vocals"),
             "op_type": clip.get("op_type") or operation.get("op_type"),
             "sound_prompt": sound_prompt,
             "lyrics": lyrics_text,
             "author_id": clip.get("author_id"),
             "created_at": clip.get("created_at"),
             "song_url": f"{FLOW_MUSIC_ORIGIN}/song/{cid}" if cid else None,
+            "audio_url": clip.get("audio_url"),
+            "wav_url": clip.get("wav_url"),
+            "image_url": clip.get("image_url"),
+            "video_url": clip.get("video_url"),
             "stream_m4a_url": (
-                f"https://storage.googleapis.com/producer-app-public/clips/{cid}.m4a"
-                if cid
-                else None
+                clip.get("audio_url")
+                or (
+                    f"https://storage.googleapis.com/producer-app-public/clips/{cid}.m4a"
+                    if cid
+                    else None
+                )
             ),
         }
 
@@ -471,8 +512,8 @@ class FlowMusicApiClient:
                         "song_url": f"{FLOW_MUSIC_ORIGIN}/song/{clip_id}",
                     }
 
-            # Last resort: click More options -> Download -> WAV/MP3/M4A with Playwright expect_download
-            more_btn = page.locator('button[aria-label*="More options" i]').first
+            # Last resort: click main song More options -> Download -> WAV/MP3/M4A
+            more_btn = page.locator('main button[aria-haspopup="menu"]:visible').first
             more_btn.click()
             page.get_by_text("Download", exact=False).first.hover()
             with page.expect_download(timeout=120_000) as dl_info:

@@ -1,6 +1,6 @@
 # gmusic-cli (`gmusic`)
 
-[![Tests](https://img.shields.io/badge/tests-36%20passed-brightgreen.svg)](./tests)
+[![Tests](https://img.shields.io/badge/tests-37%20passed-brightgreen.svg)](./tests)
 [![Ruff](https://img.shields.io/endpoint?url=https://raw.githubusercontent.com/astral-sh/ruff/main/assets/badge/v2.json)](https://github.com/astral-sh/ruff)
 [![Python 3.11+](https://img.shields.io/badge/python-3.11%20%7C%203.12%20%7C%203.13-blue.svg)](https://www.python.org/)
 [![License: MIT](https://img.shields.io/badge/License-MIT-green.svg)](./LICENSE)
